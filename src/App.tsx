@@ -65,11 +65,11 @@ const statusLabels: Record<TaskStatus, string> = {
 
 const IN_PROGRESS_STATUSES: TaskStatus[] = ["waiting", "downloading", "paused", "merging", "verifying"];
 
-function isInProgressTask(task: DownloadTask) {
+export function isInProgressTask(task: DownloadTask) {
   return IN_PROGRESS_STATUSES.includes(task.status);
 }
 
-function formatBytes(value: number | null | undefined) {
+export function formatBytes(value: number | null | undefined) {
   if (value === null || value === undefined || Number.isNaN(value)) return "未知大小";
   if (value < 1024) return `${value} B`;
   const units = ["KB", "MB", "GB", "TB"];
@@ -82,11 +82,11 @@ function formatBytes(value: number | null | undefined) {
   return `${size.toFixed(size >= 100 ? 0 : size >= 10 ? 1 : 2)} ${units[unit]}`;
 }
 
-function formatSpeed(value: number) {
+export function formatSpeed(value: number) {
   return value > 0 ? `${formatBytes(value)}/s` : "—";
 }
 
-function normalizeTask(value: DownloadTask): DownloadTask {
+export function normalizeTask(value: DownloadTask): DownloadTask {
   const raw = value as unknown as Record<string, unknown>;
   const numberField = (snakeCase: string, camelCase: string, fallback: number) => {
     const candidate = raw[snakeCase] ?? raw[camelCase];
@@ -100,28 +100,82 @@ function normalizeTask(value: DownloadTask): DownloadTask {
   const downloadedBytes = numberField("downloaded_bytes", "downloadedBytes", 0);
   const totalBytes = nullableNumberField("total_bytes", "totalBytes")
     ?? (value.status === "completed" && downloadedBytes > 0 ? downloadedBytes : null);
+  const connectionMode = raw.connection_mode === "auto" || raw.connection_mode === "manual" ? raw.connection_mode : null;
+  const normalizedSegments = Array.isArray(raw.segments)
+    ? raw.segments.map((rawSegment, index) => {
+      const segment = rawSegment as Record<string, unknown>;
+      const downloaded = typeof segment.downloaded === "number" && Number.isFinite(segment.downloaded) ? segment.downloaded : 0;
+      const completed = segment.completed === true;
+      const inheritedStatus = completed ? "completed" : value.status === "downloading" ? "downloading" : value.status === "paused" ? "paused" : "waiting";
+      const rawStatus = typeof segment.status === "string" ? segment.status : null;
+      // 兼容旧版任务：后端曾把正在运行的分段恢复成 waiting，但任务本身已经是 downloading。
+      const status = rawStatus === "waiting" && value.status === "downloading" && !completed
+        ? "downloading"
+        : rawStatus ?? inheritedStatus;
+      return {
+        index: typeof segment.index === "number" ? segment.index : index,
+        start: typeof segment.start === "number" ? segment.start : 0,
+        end: typeof segment.end === "number" ? segment.end : 0,
+        downloaded,
+        completed,
+        status: ["waiting", "downloading", "paused", "completed", "cancelled", "failed"].includes(status)
+          ? status as DownloadTask["segments"][number]["status"]
+          : "waiting",
+      };
+    })
+    : [];
+  const fallbackConnections = numberField("connections", "connections", 1);
+  const fallbackSegments = normalizedSegments.length === 0 && value.supports_range === true && totalBytes && value.status !== "completed"
+    ? Array.from({ length: Math.min(32, Math.max(1, fallbackConnections)) }, (_, index) => {
+      const count = Math.min(32, Math.max(1, fallbackConnections));
+      const each = Math.floor(totalBytes / count);
+      const start = index * each;
+      const end = index === count - 1 ? totalBytes - 1 : start + each - 1;
+      return { index, start, end, downloaded: 0, completed: false, status: value.status === "downloading" ? "downloading" as const : "waiting" as const };
+    })
+    : [];
 
   return {
     ...value,
+    segments: normalizedSegments.length > 0 ? normalizedSegments : fallbackSegments,
     total_bytes: totalBytes,
     downloaded_bytes: downloadedBytes,
+    connection_mode: connectionMode,
     speed_bps: numberField("speed_bps", "speedBps", 0),
     eta_seconds: nullableNumberField("eta_seconds", "etaSeconds"),
   };
 }
 
-function mergeTask(current: DownloadTask[], incoming: DownloadTask[]) {
+export function mergeTask(current: DownloadTask[], incoming: DownloadTask[]) {
   const latest = new Map(incoming.map((task) => [task.id, normalizeTask(task)]));
   const merged = current.map((task) => {
     const next = latest.get(task.id);
     if (!next) return task;
-    return task.updated_at > next.updated_at ? task : next;
+    const incomingHasOnlySyntheticSegments = next.supports_range === true
+      && next.segments.length > 0
+      && task.segments.length > 0
+      && next.segments.every((segment) => segment.downloaded === 0)
+      && task.segments.some((segment) => segment.downloaded > 0);
+    const incomingRegressesSegments = next.supports_range === true
+      && task.segments.length > 0
+      && (next.segments.length === 0 || incomingHasOnlySyntheticSegments);
+    if (task.updated_at > next.updated_at || incomingRegressesSegments) return task;
+    // Rust 端的时间戳按秒保存，启动后的多个事件可能拥有相同时间戳。
+    // 轮询或事件乱序时，不能让较小的总进度覆盖已经展示的进度。
+    if (task.updated_at === next.updated_at && next.downloaded_bytes < task.downloaded_bytes) {
+      return {
+        ...next,
+        downloaded_bytes: task.downloaded_bytes,
+        segments: task.segments.length > next.segments.length ? task.segments : next.segments,
+      };
+    }
+    return next;
   });
   const existingIds = new Set(current.map((task) => task.id));
   return [...merged, ...incoming.filter((task) => !existingIds.has(task.id)).map(normalizeTask)];
 }
 
-function formatEta(value: number | null) {
+export function formatEta(value: number | null) {
   if (value === null || !Number.isFinite(value)) return "计算中";
   if (value < 60) return `${Math.max(1, Math.round(value))} 秒`;
   const minutes = Math.floor(value / 60);
@@ -129,9 +183,25 @@ function formatEta(value: number | null) {
   return `${minutes} 分 ${seconds.toString().padStart(2, "0")} 秒`;
 }
 
-function progressOf(task: DownloadTask) {
+export function progressOf(task: DownloadTask) {
   if (!task.total_bytes) return 0;
   return Math.min(100, Math.round((task.downloaded_bytes / task.total_bytes) * 1000) / 10);
+}
+
+export function progressOfSegment(segment: DownloadTask["segments"][number]) {
+  const size = Math.max(1, segment.end - segment.start + 1);
+  return Math.min(100, Math.round((segment.downloaded / size) * 1000) / 10);
+}
+
+export function activeSegmentsOf(task: DownloadTask) {
+  if (task.status === "downloading") {
+    return task.segments.filter((segment) => !segment.completed && (segment.status === "downloading" || segment.status === "waiting")).length;
+  }
+  return task.segments.filter((segment) => segment.status === "downloading").length;
+}
+
+function segmentStatusLabel(status: DownloadTask["segments"][number]["status"]) {
+  return status === "downloading" ? "下载中" : status === "completed" ? "完成" : status === "paused" ? "暂停" : status === "failed" ? "失败" : status === "cancelled" ? "已取消" : "等待";
 }
 
 function App() {
@@ -144,6 +214,7 @@ function App() {
   const [query, setQuery] = useState("");
   const [notice, setNotice] = useState<{ type: "success" | "error" | "info"; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [pendingTaskId, setPendingTaskId] = useState<string | null>(null);
   const [newTask, setNewTask] = useState<NewTaskForm>({ url: "", fileName: "", saveDir: DEFAULT_DOWNLOAD_DIR, connections: "auto", start: true, conflict: "rename" });
 
   const selected = tasks.find((task) => task.id === selectedId) ?? null;
@@ -244,11 +315,11 @@ function App() {
         conflict: newTask.conflict,
       });
       setTasks((current) => [task, ...current]);
-      setSelectedId(task.id);
+      setSelectedId(null);
       setShowNew(false);
       if (newTask.start) {
         const started = await invoke<DownloadTask>("start_task", { taskId: task.id });
-        setTasks((current) => current.map((currentTask) => currentTask.id === started.id ? started : currentTask));
+        setTasks((current) => mergeTask(current, [started]));
       }
       setNotice({ type: "success", text: info.supports_range ? "任务已创建，正在进行分段下载。" : "服务器不支持 Range，已自动使用单连接下载。" });
     } catch (error) {
@@ -287,10 +358,16 @@ function App() {
   }
 
   async function controlTask(task: DownloadTask, action: "start_task" | "pause_task" | "resume_task") {
-    await run(async () => {
-      const updated = await invoke<DownloadTask>(action, { taskId: task.id });
-      setTasks((current) => mergeTask(current, [updated]));
-    });
+    if (pendingTaskId === task.id) return;
+    setPendingTaskId(task.id);
+    try {
+      await run(async () => {
+        const updated = await invoke<DownloadTask>(action, { taskId: task.id });
+        setTasks((current) => mergeTask(current, [updated]));
+      });
+    } finally {
+      setPendingTaskId((current) => current === task.id ? null : current);
+    }
   }
 
   async function deleteTask(task: DownloadTask) {
@@ -348,7 +425,7 @@ function App() {
 
         <section className="task-section">
           <div className="section-heading"><div><h2>下载任务</h2><span>{visibleTasks.length} 个任务 · 自动保存进度</span></div><div className="section-tools"><div className="search-box"><Search size={16} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索文件名或地址" /></div><button className="filter-button" onClick={() => setFilter(filter === "all" ? "downloading" : filter === "downloading" ? "completed" : "all")}>{filter === "all" ? "全部" : filter === "downloading" ? "进行中" : "已完成"}<ChevronRight size={15} /></button></div></div>
-          {visibleTasks.length === 0 ? <EmptyState onNew={openNewDialog} /> : <div className="task-list">{visibleTasks.map((task) => <TaskCard key={task.id} task={task} selected={task.id === selectedId} onSelect={() => setSelectedId(task.id)} onControl={controlTask} onDelete={deleteTask} onOpenFolder={() => void run(() => invoke("open_folder", { path: task.save_dir }).then(() => undefined))} />)}</div>}
+           {visibleTasks.length === 0 ? <EmptyState onNew={openNewDialog} /> : <div className="task-list">{visibleTasks.map((task) => <TaskCard key={task.id} task={task} selected={task.id === selectedId} pending={pendingTaskId === task.id} onSelect={() => setSelectedId(task.id)} onControl={controlTask} onDelete={deleteTask} onOpenFolder={() => void run(() => invoke("open_folder", { path: task.save_dir }).then(() => undefined))} />)}</div>}
         </section>
         <footer className="statusbar"><span><span className="status-dot" />本地运行 · 不上传任何下载信息</span><span>{activeCount > 0 ? `${activeCount} 个任务正在处理` : "当前没有活动下载"} · {formatSpeed(totalSpeed)}</span></footer>
       </main>
@@ -369,14 +446,29 @@ function EmptyState({ onNew }: { onNew: () => void }) {
   return <div className="empty-state"><div className="empty-logo"><img src="/HaHaen-IDM-icon-v2.png" alt="HaHaen" /></div><h3>还没有下载任务</h3><p>粘贴一个链接，开始你的第一次高速下载。</p><button className="primary-button" onClick={onNew}><Plus size={18} />新建下载</button><span className="empty-hint"><ClipboardPaste size={14} />支持 HTTP / HTTPS 链接</span></div>;
 }
 
-function TaskCard({ task, selected, onSelect, onControl, onDelete, onOpenFolder }: { task: DownloadTask; selected: boolean; onSelect: () => void; onControl: (task: DownloadTask, action: "start_task" | "pause_task" | "resume_task") => void; onDelete: (task: DownloadTask) => void; onOpenFolder: () => void }) {
+function SegmentProgress({ task, detailed = false }: { task: DownloadTask; detailed?: boolean }) {
+  if (!task.segments.length) return null;
+  const active = activeSegmentsOf(task);
+  return <div className={`segment-progress-wrap ${detailed ? "detailed" : ""}`}>
+    <div className="segment-progress-head"><span>{task.segments.length} 个连接 · {active} 个正在下载</span><span>{task.segments.filter((segment) => segment.completed).length}/{task.segments.length} 个分段完成</span></div>
+    <div className="segment-progress-grid">
+      {task.segments.map((segment) => <div className={`segment-cell ${segment.status}`} key={segment.index} title={`连接 ${segment.index + 1}：${segmentStatusLabel(segment.status)}，${progressOfSegment(segment)}%`}>
+        <span className="segment-cell-track"><i style={{ width: `${progressOfSegment(segment)}%` }} /></span>
+        {detailed && <span className="segment-cell-label">连接 {segment.index + 1}<small>{progressOfSegment(segment)}% · {segmentStatusLabel(segment.status)}</small></span>}
+      </div>)}
+    </div>
+  </div>;
+}
+
+function TaskCard({ task, selected, pending, onSelect, onControl, onDelete, onOpenFolder }: { task: DownloadTask; selected: boolean; pending: boolean; onSelect: () => void; onControl: (task: DownloadTask, action: "start_task" | "pause_task" | "resume_task") => void; onDelete: (task: DownloadTask) => void; onOpenFolder: () => void }) {
   const progress = progressOf(task);
   const canStart = ["waiting", "failed", "cancelled"].includes(task.status);
   return <article className={`task-card ${selected ? "selected" : ""}`} onClick={onSelect}>
     <div className="file-icon"><HardDriveDownload size={22} /></div>
-    <div className="task-main"><div className="task-title-row"><div className="task-name-wrap"><h3 title={task.file_name}>{task.file_name}</h3><span className={`status-label ${task.status}`}><span />{statusLabels[task.status] ?? task.status}</span></div><div className="task-actions" onClick={(event) => event.stopPropagation()}>{canStart && <button title="开始" onClick={() => onControl(task, "start_task")}><Play size={16} /></button>}{task.status === "downloading" && <button title="暂停" onClick={() => onControl(task, "pause_task")}><Pause size={16} /></button>}{task.status === "paused" && <button title="继续" onClick={() => onControl(task, "resume_task")}><CirclePlay size={17} /></button>}<button title="删除任务" onClick={() => onDelete(task)}><Trash2 size={16} /></button><button title="打开文件夹" onClick={onOpenFolder}><FolderOpen size={16} /></button><button title="更多"><MoreHorizontal size={17} /></button></div></div>
+    <div className="task-main"><div className="task-title-row"><div className="task-name-wrap"><h3 title={task.file_name}>{task.file_name}</h3><span className={`status-label ${task.status}`}><span />{statusLabels[task.status] ?? task.status}</span></div><div className="task-actions" onClick={(event) => event.stopPropagation()}>{canStart && <button title="开始" disabled={pending} onClick={() => onControl(task, "start_task")}>{pending ? <LoaderCircle className="spin" size={16} /> : <Play size={16} />}</button>}{task.status === "downloading" && <button title="暂停" disabled={pending} onClick={() => onControl(task, "pause_task")}>{pending ? <LoaderCircle className="spin" size={16} /> : <Pause size={16} />}</button>}{task.status === "paused" && <button title="继续" disabled={pending} onClick={() => onControl(task, "resume_task")}>{pending ? <LoaderCircle className="spin" size={17} /> : <CirclePlay size={17} />}</button>}<button title="删除任务" onClick={() => onDelete(task)}><Trash2 size={16} /></button><button title="打开文件夹" onClick={onOpenFolder}><FolderOpen size={16} /></button><button title="更多"><MoreHorizontal size={17} /></button></div></div>
       <div className="task-meta"><span>{formatBytes(task.downloaded_bytes)} <i>/</i> {formatBytes(task.total_bytes)}</span><span className="meta-separator">·</span><span>{task.connections} 连接</span><span className="meta-separator">·</span><span title={task.save_dir}>{task.save_dir || "未设置目录"}</span></div>
       <div className="progress-row"><div className="progress-track"><div className={`progress-fill ${task.status}`} style={{ width: `${progress}%` }} /></div><strong>{progress}%</strong></div>
+      <SegmentProgress task={task} />
       <div className="task-footer"><span>{formatSpeed(task.speed_bps)}</span><span>{task.status === "downloading" ? `剩余 ${formatEta(task.eta_seconds)}` : task.status === "completed" ? "文件已就绪" : task.error || "等待操作"}</span><span className="task-updated">{task.supports_range === false ? "单连接" : `${task.connections} 分段`}</span></div>
     </div>
   </article>;

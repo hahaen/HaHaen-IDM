@@ -5,8 +5,21 @@ $exe = Join-Path $root "src-tauri\target\release\HaHaen-IDM.exe"
 $portable = Join-Path $root "portable"
 $zip = Join-Path $root "HaHaen-IDM-portable.zip"
 
+$tauriCli = Join-Path $root "node_modules\.bin\tauri.cmd"
+if (-not (Test-Path -LiteralPath $tauriCli)) {
+  throw "Tauri CLI not found: $tauriCli. Run pnpm install first."
+}
+
+Push-Location $root
+& $tauriCli build --no-bundle
+$buildExitCode = $LASTEXITCODE
+Pop-Location
+if ($buildExitCode -ne 0) {
+  throw "Tauri release build failed with exit code $buildExitCode."
+}
+
 if (-not (Test-Path -LiteralPath $exe)) {
-  throw "Executable not found: $exe. Run pnpm tauri build first."
+  throw "Executable not found after Tauri build: $exe"
 }
 
 if (Test-Path -LiteralPath $portable) {

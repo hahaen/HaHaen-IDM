@@ -14,6 +14,7 @@ export interface SegmentState {
   end: number;
   downloaded: number;
   completed: boolean;
+  status: "waiting" | "downloading" | "paused" | "completed" | "cancelled" | "failed";
 }
 
 export interface DownloadTask {
@@ -28,6 +29,7 @@ export interface DownloadTask {
   speed_bps: number;
   eta_seconds: number | null;
   connections: number;
+  connection_mode: "auto" | "manual" | null;
   supports_range: boolean | null;
   etag: string | null;
   last_modified: string | null;
