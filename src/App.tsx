@@ -35,10 +35,10 @@ import type { DownloadTask, Settings, TaskStatus, UrlInfo } from "./types";
 
 type NewTaskForm = { url: string; fileName: string; saveDir: string; connections: number | "auto"; start: boolean; conflict: string };
 
-const DEFAULT_DOWNLOAD_DIR = "C:\\Users\\hahaen\\Desktop";
-
 const fallbackSettings: Settings = {
-  default_download_dir: DEFAULT_DOWNLOAD_DIR,
+  // 默认目录由 Rust 根据系统 Downloads 已知文件夹动态提供。
+  // 后端返回前保持为空，避免把相对路径误当成真实的系统下载目录。
+  default_download_dir: "",
   default_connections: 0,
   max_active_tasks: 3,
   auto_start: true,
@@ -215,7 +215,7 @@ function App() {
   const [notice, setNotice] = useState<{ type: "success" | "error" | "info"; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [pendingTaskId, setPendingTaskId] = useState<string | null>(null);
-  const [newTask, setNewTask] = useState<NewTaskForm>({ url: "", fileName: "", saveDir: DEFAULT_DOWNLOAD_DIR, connections: "auto", start: true, conflict: "rename" });
+  const [newTask, setNewTask] = useState<NewTaskForm>({ url: "", fileName: "", saveDir: "", connections: "auto", start: true, conflict: "rename" });
 
   const selected = tasks.find((task) => task.id === selectedId) ?? null;
   const activeCount = tasks.filter(isInProgressTask).length;
@@ -408,7 +408,7 @@ function App() {
       <main className="main-content">
         <header className="topbar">
           <div><div className="eyebrow">下载中心 / 我的任务</div><h1>全部任务</h1></div>
-          <div className="topbar-actions"><div className="online-pill"><span className="pulse-dot" />服务就绪</div><button className="icon-button" title="刷新" onClick={() => void loadData()}><RefreshCw size={18} /></button><button className="avatar-button"><img src="/HaHaen-IDM-icon-v2.png" alt="用户" /></button></div>
+          <div className="topbar-actions"><div className="online-pill"><span className="pulse-dot" />服务就绪</div><button className="icon-button" title="刷新" onClick={() => void loadData()}><RefreshCw size={18} /></button></div>
         </header>
 
         <section className="hero-card">

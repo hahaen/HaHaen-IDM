@@ -19,7 +19,6 @@ use url::Url;
 use uuid::Uuid;
 
 const DATA_FILE: &str = "tasks.json";
-const DEFAULT_DOWNLOAD_DIR: &str = r"C:\Users\hahaen\Desktop";
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct UrlInfo {
@@ -138,7 +137,7 @@ enum WorkerStop {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            default_download_dir: DEFAULT_DOWNLOAD_DIR.to_string(),
+            default_download_dir: default_download_dir(),
             // 0 表示自动根据文件大小和服务器 Range 能力选择连接数。
             default_connections: 0,
             max_active_tasks: 3,
@@ -164,12 +163,28 @@ fn portable_data_dir() -> PathBuf {
     portable_root().join("data")
 }
 
+fn default_download_dir() -> String {
+    dirs::download_dir()
+        .or_else(|| dirs::home_dir().map(|home| home.join("Downloads")))
+        .unwrap_or_else(portable_root)
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn is_legacy_default_download_dir(path: &str) -> bool {
+    dirs::home_dir()
+        .map(|home| Path::new(path) == home.join("Desktop"))
+        .unwrap_or(false)
+}
+
 fn load_store(data_dir: &Path) -> PersistedStore {
     let path = data_dir.join(DATA_FILE);
     if let Some(store) = fs::read_to_string(path).ok().and_then(|raw| serde_json::from_str::<PersistedStore>(&raw).ok()) {
         let mut store = store;
-        if store.settings.default_download_dir.trim().is_empty() {
-            store.settings.default_download_dir = DEFAULT_DOWNLOAD_DIR.to_string();
+        if store.settings.default_download_dir.trim().is_empty()
+            || is_legacy_default_download_dir(&store.settings.default_download_dir)
+        {
+            store.settings.default_download_dir = default_download_dir();
         }
         return store;
     }
@@ -321,7 +336,11 @@ fn list_tasks(state: State<'_, AppState>) -> Result<Vec<DownloadTask>, String> {
 
 #[tauri::command]
 fn get_settings(state: State<'_, AppState>) -> Result<Settings, String> {
-    let store = state.store.lock().map_err(|_| "任务数据锁定失败".to_string())?;
+    let mut store = state.store.lock().map_err(|_| "任务数据锁定失败".to_string())?;
+    if store.settings.default_download_dir.trim().is_empty() {
+        store.settings.default_download_dir = default_download_dir();
+        persist_locked(&store, &state.data_dir)?;
+    }
     Ok(store.settings.clone())
 }
 
@@ -329,6 +348,9 @@ fn get_settings(state: State<'_, AppState>) -> Result<Settings, String> {
 fn save_settings(state: State<'_, AppState>, settings: Settings) -> Result<Settings, String> {
     let mut store = state.store.lock().map_err(|_| "任务数据锁定失败".to_string())?;
     let mut next = settings;
+    if next.default_download_dir.trim().is_empty() {
+        next.default_download_dir = default_download_dir();
+    }
     // 0 保留为“自动”，手动设置时限制在 1～32 个连接。
     next.default_connections = next.default_connections.clamp(0, 32);
     next.max_active_tasks = next.max_active_tasks.clamp(1, 8);
@@ -356,14 +378,19 @@ fn initial_connections(target: u32, automatic: bool) -> u32 {
     if automatic { target.clamp(1, 2) } else { target.clamp(1, 32) }
 }
 
+fn resolved_save_dir(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.is_empty() { default_download_dir() } else { trimmed.to_string() }
+}
+
 #[tauri::command]
 fn create_task(state: State<'_, AppState>, url: String, file_name: String, save_dir: String, connections: u32, metadata: UrlInfo, conflict: String) -> Result<DownloadTask, String> {
     let parsed = Url::parse(&url).map_err(|_| "下载地址格式不正确".to_string())?;
     if !matches!(parsed.scheme(), "http" | "https") { return Err("仅支持 HTTP 和 HTTPS 下载地址".into()); }
-    if save_dir.trim().is_empty() { return Err("请选择文件保存目录".into()); }
+    let save_dir = resolved_save_dir(&save_dir);
     let id = Uuid::new_v4().to_string();
     let mut clean_name = sanitize_filename(&file_name);
-    let target = Path::new(save_dir.trim()).join(&clean_name);
+    let target = Path::new(&save_dir).join(&clean_name);
     if target.exists() {
         match conflict.as_str() {
             "cancel" => return Err("目标目录中已存在同名文件，任务已取消。".into()),
@@ -373,7 +400,7 @@ fn create_task(state: State<'_, AppState>, url: String, file_name: String, save_
                 let extension = path.extension().and_then(|value| value.to_str()).map(|value| format!(".{value}")).unwrap_or_default();
                 for index in 1..10000 {
                     let candidate = format!("{stem} ({index}){extension}");
-                    if !Path::new(save_dir.trim()).join(&candidate).exists() { clean_name = candidate; break; }
+                    if !Path::new(&save_dir).join(&candidate).exists() { clean_name = candidate; break; }
                 }
             }
             _ => {}
@@ -384,7 +411,7 @@ fn create_task(state: State<'_, AppState>, url: String, file_name: String, save_
     let now = Utc::now().to_rfc3339();
     let total_bytes = positive_size(metadata.total_bytes);
     let selected_connections = if connections == 0 { auto_connections(total_bytes, metadata.supports_range) } else { connections.clamp(1, 32) };
-    let task = DownloadTask { id, url, file_name: clean_name, save_dir: save_dir.trim().to_string(), temp_dir: temp_dir.to_string_lossy().to_string(), status: "waiting".into(), total_bytes, downloaded_bytes: 0, speed_bps: 0, eta_seconds: None, connections: selected_connections, connection_mode: Some(if connections == 0 { "auto".into() } else { "manual".into() }), supports_range: Some(metadata.supports_range), etag: metadata.etag, last_modified: metadata.last_modified, error: None, created_at: now.clone(), updated_at: now, segments: Vec::new() };
+    let task = DownloadTask { id, url, file_name: clean_name, save_dir, temp_dir: temp_dir.to_string_lossy().to_string(), status: "waiting".into(), total_bytes, downloaded_bytes: 0, speed_bps: 0, eta_seconds: None, connections: selected_connections, connection_mode: Some(if connections == 0 { "auto".into() } else { "manual".into() }), supports_range: Some(metadata.supports_range), etag: metadata.etag, last_modified: metadata.last_modified, error: None, created_at: now.clone(), updated_at: now, segments: Vec::new() };
     let mut store = state.store.lock().map_err(|_| "任务数据锁定失败".to_string())?;
     store.tasks.push(task.clone());
     persist_locked(&store, &state.data_dir)?;
@@ -899,7 +926,18 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{auto_connections, build_segments, initial_connections, mark_incomplete_segments, sanitize_filename};
+    use super::{auto_connections, build_segments, default_download_dir, initial_connections, mark_incomplete_segments, resolved_save_dir, sanitize_filename};
+
+    #[test]
+    fn default_download_dir_is_resolved() {
+        assert!(!default_download_dir().trim().is_empty());
+    }
+
+    #[test]
+    fn empty_save_dir_uses_system_download_dir() {
+        assert_eq!(resolved_save_dir("  "), default_download_dir());
+        assert_eq!(resolved_save_dir("D:\\Files"), "D:\\Files");
+    }
 
     #[test]
     fn filename_is_safe_for_windows() {
